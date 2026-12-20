@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<meta name="mobile-web-app-capable" content="yes">
+<title>Phone Speaker</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #111; color: #eee;
+    font-family: -apple-system, Roboto, "Segoe UI", sans-serif; }
+  .wrap { display: flex; flex-direction: column; align-items: center;
+    justify-content: center; min-height: 100%; padding: 24px; box-sizing: border-box; text-align: center; }
+  h1 { font-weight: 500; font-size: 22px; margin: 0 0 28px; color: #aaa; letter-spacing: .5px; }
+  #go { width: 200px; height: 200px; border-radius: 50%; border: 0; font-size: 22px;
+    background: #2a7de1; color: #fff; box-shadow: 0 0 0 10px rgba(42,125,225,.18); }
+  #go.on { background: #1f9d55; box-shadow: 0 0 0 10px rgba(31,157,85,.2); }
+  #status { margin-top: 30px; font-size: 18px; min-height: 24px; }
+  #detail { margin-top: 6px; font-size: 13px; color: #888; min-height: 18px; }
+  .row { margin-top: 30px; width: 100%; max-width: 360px; }
+  .row label { display: block; font-size: 14px; color: #aaa; margin-bottom: 8px; }
+  input[type=range] { width: 100%; }
+  #meter { height: 6px; background: #222; border-radius: 3px; overflow: hidden; margin-top: 18px; }
+  #meterbar { height: 100%; width: 0; background: #1f9d55; }
+  .switch { display: flex; align-items: center; justify-content: space-between; text-align: left;
+    background: #1b1b1b; border-radius: 12px; padding: 14px 16px; }
+  .switch b { font-weight: 500; font-size: 15px; color: #ddd; display: block; }
+  .switch small { font-size: 12px; color: #777; }
+  .switch input { width: 26px; height: 26px; margin-left: 14px; flex: none; }
+  .tip { margin-top: 28px; font-size: 12px; color: #666; max-width: 360px; line-height: 1.5; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>PHONE SPEAKER</h1>
+  <button id="go">Tap to start</button>
+  <div id="status">Not started</div>
+  <div id="detail"></div>
+  <div class="row" id="bgrow">
+    <label class="switch"><span><b>Keep playing with screen off</b>
+      <small id="bgsub">Background mode: about 1–2 s delay</small></span>
+      <input type="checkbox" id="bg"></label>
+  </div>
+  <div class="row">
+    <label>Volume <span id="volv">100%</span></label>
+    <input type="range" id="vol" min="0" max="200" value="100">
+    <div id="meter"><div id="meterbar"></div></div>
+  </div>
+  <div class="tip" id="tip"></div>
+</div>
+
+<script>
+// Written in old-style JavaScript so it runs on old Android Chrome too.
+var AC = window.AudioContext || window.webkitAudioContext;
+var ctx = null, node = null, gainNode = null, ws = null, started = false;
+var srcRate = 48000, srcCh = 2, baseRatio = 1;
+var CAP = 0, bufL = null, bufR = null;
+var w = 0, r = 0, playing = false;       // w: frames written, r: fractional read position
+var TARGET = 0, MAXB = 0;                // jitter buffer target / max (frames)
+var peak = 0, underruns = 0, lastMsg = 0;
+
+function $(id) { return document.getElementById(id); }
+// Every status change is also reported to the PC window, to make problems easy to diagnose.
+function report(msg) { try { (new Image()).src = "/log?" + encodeURIComponent(msg) + "&_=" + Date.now(); } catch (e) {} }
+var lastReported = "";
+function setStatus(s, d) {
+  $("status").textContent = s; if (d !== undefined) $("detail").textContent = d;
+  var line = s + (d ? " / " + d : "");
+  if (s !== "Playing" && line !== lastReported) { lastReported = line; report("status: " + line); }
+  else if (s === "Playing" && lastReported.indexOf("status: Playing") < 0 && lastReported.indexOf("Playing") !== 0) { lastReported = "Playing"; report("status: Playing (" + (d || "") + ")"); }
+}
+window.onerror = function (m, src, line) { report("JS error: " + m + " (line " + line + ")"); };
+report("page loaded: " + navigator.userAgent);
+
+function setFormat(rate, ch) {
+  srcRate = rate; srcCh = ch;
+  CAP = rate * 2;
+  bufL = new Float32Array(CAP); bufR = new Float32Array(CAP);
+  w = 0; r = 0; playing = false;
+  baseRatio = srcRate / ctx.sampleRate;
+  TARGET = Math.round(rate * 0.10);   // aim for ~100 ms buffered
+  MAXB = Math.round(rate * 0.40);     // never let it lag more than ~400 ms
+}
+
+function onAudio(ab) {
+  if (!bufL) return;
+  var s = new Int16Array(ab), ch = srcCh;
+  var frames = Math.floor(s.length / ch), i, idx, j;
+  for (i = 0; i < frames; i++) {
+    idx = (w + i) % CAP; j = i * ch;
+    bufL[idx] = s[j] / 32768;
+    bufR[idx] = ch > 1 ? s[j + 1] / 32768 : bufL[idx];
+  }
+  w += frames;
+  if (w - r > MAXB) r = w - TARGET;   // fell behind: jump forward to stay low-latency
+  lastMsg = Date.now();
+}
+
+function process(e) {
+  var L = e.outputBuffer.getChannelData(0);
+  var R = e.outputBuffer.numberOfChannels > 1 ? e.outputBuffer.getChannelData(1) : null;
+  var n = L.length, i, avail = w - r;
+  if (!playing) {
+    if (bufL && avail >= TARGET) playing = true;
+    else { for (i = 0; i < n; i++) { L[i] = 0; if (R) R[i] = 0; } return; }
+  }
+  // Gently speed up / slow down (max 0.5%) to keep the buffer near its target.
+  var adj = (avail - TARGET) / TARGET * 0.005;
+  if (adj > 0.005) adj = 0.005; else if (adj < -0.005) adj = -0.005;
+  var ratio = baseRatio * (1 + adj), pk = 0;
+  for (i = 0; i < n; i++) {
+    if (w - r < 2) {                    // ran dry: fill silence and re-buffer
+      for (; i < n; i++) { L[i] = 0; if (R) R[i] = 0; }
+      playing = false; underruns++; break;
+    }
+    var i0 = Math.floor(r), f = r - i0, a = i0 % CAP, b = (i0 + 1) % CAP;
+    var lv = bufL[a] + (bufL[b] - bufL[a]) * f;
+    var rv = bufR[a] + (bufR[b] - bufR[a]) * f;
+    L[i] = R ? lv : (lv + rv) * 0.5; if (R) R[i] = rv;
+    if (lv > pk) pk = lv; else if (-lv > pk) pk = -lv;
+    r += ratio;
+  }
+  peak = Math.max(pk, peak * 0.85);
+}
+
+var transport = "ws", wsFails = 0, linkUp = false, streamCtl = null;
+if (/[?&]transport=http/.test(location.search)) transport = "http";
+var mode = "";          // "live" (Web Audio, low delay) or "bg" (MP3 stream, screen-off)
+var audioEl = null, bgPausedByUser = false, bgRetry = null;
+
+function store(k, v) { try { if (v === undefined) return localStorage.getItem(k); localStorage.setItem(k, v); } catch (e) {} return null; }
+function bgWanted() { return $("bg").checked; }
+
+function showTip() {
+  $("tip").textContent = bgWanted()
+    ? "You can turn the screen off or lock the phone. Use the phone's volume buttons. Pause/resume from the notification jumps back to live."
+    : "Keep this page open with the screen on. Tip: turn on \"Stay awake\" in Developer options so the screen stays on while plugged in.";
+}
+
+// ---------- Live mode (Web Audio + WebSocket, ~0.1 s delay) ----------
+function connect() {
+  if (mode !== "live") return;
+  if (transport === "http") { connectHttp(); return; }
+  setStatus("Connecting to PC...");
+  try { ws = new WebSocket("ws://" + location.host + "/ws"); }
+  catch (err) { setStatus("This browser can't connect", "Use Chrome or Firefox"); return; }
+  var me = ws, opened = false;
+  ws.binaryType = "arraybuffer";
+  ws.onopen = function () { opened = true; wsFails = 0; linkUp = true; setStatus("Connected", "Waiting for sound from the PC..."); };
+  ws.onmessage = function (m) {
+    if (typeof m.data === "string") {
+      var fmt = JSON.parse(m.data);
+      if (fmt.error) { bufL = null; playing = false; setStatus("Problem on the PC", fmt.error); return; }
+      setFormat(fmt.rate, fmt.channels);
+    } else onAudio(m.data);
+  };
+  ws.onerror = function () { report("websocket error event"); };
+  ws.onclose = function (ev) {
+    report("websocket closed, code " + (ev && ev.code) + (ev && ev.reason ? " " + ev.reason : ""));
+    if (ws !== me || mode !== "live") return;
+    linkUp = false; playing = false;
+    if (!opened && ++wsFails >= 2 && window.fetch && window.ReadableStream) {
+      transport = "http";            // this browser/network blocks WebSockets: use a plain HTTP stream
+      report("WebSocket keeps failing, switching to HTTP stream");
+      setTimeout(connect, 200);
+      return;
+    }
+    setStatus("Lost connection to PC", "Retrying... (is Phone Speaker running?)");
+    setTimeout(connect, 1500);
+  };
+}
+
+function connectHttp() {
+  setStatus("Connecting to PC...", "");
+  var ctl = window.AbortController ? new AbortController() : null;
+  streamCtl = ctl;
+  var opts = { cache: "no-store" }; if (ctl) opts.signal = ctl.signal;
+  var hdr = [], carry = null;
+  function handle(u8) {
+    var i = 0;
+    while (hdr.length < 8 && i < u8.length) hdr.push(u8[i++]);
+    if (hdr.length === 8 && !bufL) {
+      var rate = hdr[0] | (hdr[1] << 8) | (hdr[2] << 16) | (hdr[3] << 24);
+      var ch = hdr[4] | (hdr[5] << 8);
+      setFormat(rate, ch);
+    }
+    if (i >= u8.length || !bufL) return;
+    var data = u8.subarray(i);
+    if (carry) { var m = new Uint8Array(carry.length + data.length); m.set(carry); m.set(data, carry.length); data = m; carry = null; }
+    var fb = 2 * srcCh, usable = data.length - (data.length % fb);
+    if (usable < data.length) carry = data.slice(usable);
+    if (usable) { var copy = new Uint8Array(usable); copy.set(data.subarray(0, usable)); onAudio(copy.buffer); }
+  }
+  fetch("/stream?t=" + Date.now(), opts).then(function (resp) {
+    if (!resp.ok) throw new Error(resp.status === 503 ? "PC has no audio source yet (see PC window)" : "HTTP " + resp.status);
+    if (streamCtl !== ctl) return;
+    bufL = null; linkUp = true;
+    setStatus("Connected", "Waiting for sound from the PC...");
+    var reader = resp.body.getReader();
+    function pump() {
+      return reader.read().then(function (res) {
+        if (res.done) throw new Error("stream ended");
+        if (streamCtl !== ctl) { try { reader.cancel(); } catch (e) {} return; }
+        handle(res.value);
+        return pump();
+      });
+    }
+    return pump();
+  })["catch"](function (e) {
+    if (mode !== "live" || streamCtl !== ctl) return;
+    linkUp = false; playing = false; bufL = null;
+    report("HTTP stream problem: " + (e && e.message));
+    setStatus("Lost connection to PC", "Retrying... " + ((e && e.message) || ""));
+    setTimeout(connect, 1500);
+  });
+}
+
+function startLive() {
+  stopBg();
+  mode = "live";
+  if (!AC) { setStatus("This browser has no Web Audio", "Turn on \"Keep playing with screen off\" instead"); return; }
+  if (!ctx) {
+    ctx = new AC();
+    gainNode = ctx.createGain ? ctx.createGain() : ctx.createGainNode();
+    var mk = ctx.createScriptProcessor || ctx.createJavaScriptNode;
+    node = mk.call(ctx, 2048, 0, 2);
+    node.onaudioprocess = process;
+    node.connect(gainNode); gainNode.connect(ctx.destination);
+    // Play a silent buffer inside the tap to unlock audio on picky browsers.
+    var sb = ctx.createBuffer(1, 1, 22050), sn = ctx.createBufferSource();
+    sn.buffer = sb; sn.connect(ctx.destination);
+    if (sn.start) sn.start(0); else sn.noteOn(0);
+  }
+  // iOS 17+: treat this as media playback so the silent switch doesn't mute it.
+  try { if (navigator.audioSession) navigator.audioSession.type = "playback"; } catch (e) {}
+  if (ctx.resume) ctx.resume();
+  setVol();
+  if (navigator.wakeLock) {
+    try { var pr = navigator.wakeLock.request("screen"); if (pr && pr["catch"]) pr["catch"](function () {}); } catch (e) {}
+  }
+  connect();
+}
+
+function stopLive() {
+  if (streamCtl) { var c = streamCtl; streamCtl = null; try { c.abort(); } catch (e) {} }
+  linkUp = false;
+  if (ws) { var o = ws; ws = null; o.onclose = null; try { o.close(); } catch (e) {} }
+  playing = false; bufL = null;
+  if (ctx && ctx.suspend) ctx.suspend();
+}
+
+// ---------- Background mode (<audio> + live MP3, keeps playing screen-off) ----------
+function bgLoad() {
+  clearTimeout(bgRetry);
+  bgPausedByUser = false;
+  audioEl.src = "/live.mp3?t=" + Date.now();
+  var pr = audioEl.play();
+  if (pr && pr["catch"]) pr["catch"](function (e) {
+    report("play() refused: " + (e && (e.name + " " + e.message)));
+    if (e && e.name === "NotAllowedError") setStatus("Tap the button to resume", "");
+  });
+}
+
+function bgRetryLater(msg) {
+  if (mode !== "bg") return;
+  setStatus(msg, "Retrying... (details are in the PC window)");
+  clearTimeout(bgRetry);
+  bgRetry = setTimeout(bgLoad, 2000);
+}
+
+function startBg() {
+  stopLive();
+  mode = "bg";
+  if (!audioEl) {
+    audioEl = new Audio();
+    audioEl.preload = "none";
+    audioEl.addEventListener("playing", function () { setStatus("Playing", "background mode"); });
+    audioEl.addEventListener("waiting", function () { if (mode === "bg") setStatus("Buffering...", ""); });
+    audioEl.addEventListener("stalled", function () { report("audio: stalled"); });
+    audioEl.addEventListener("loadedmetadata", function () { report("audio: got stream info"); });
+    audioEl.addEventListener("error", function () { report("audio error code " + (audioEl.error && audioEl.error.code)); bgRetryLater("Couldn't reach the PC's stream"); });
+    audioEl.addEventListener("ended", function () { bgRetryLater("Stream ended"); });
+    audioEl.addEventListener("pause", function () {
+      if (mode === "bg" && audioEl.getAttribute("src")) { bgPausedByUser = true; setStatus("Paused", "press play to jump back to live"); }
+    });
+    audioEl.addEventListener("play", function () {
+      if (mode === "bg" && bgPausedByUser) bgLoad();  // resume = jump to live, not old audio
+    });
+  }
+  if ("mediaSession" in navigator && window.MediaMetadata) {
+    try { navigator.mediaSession.metadata = new MediaMetadata({ title: "PC audio", artist: "Phone Speaker" }); } catch (e) {}
+  }
+  setVol();
+  setStatus("Starting background stream...", "");
+  bgLoad();
+}
+
+function stopBg() {
+  clearTimeout(bgRetry);
+  if (audioEl) {
+    var wasBg = mode === "bg"; mode = "";
+    audioEl.pause(); audioEl.removeAttribute("src");
+    try { audioEl.load(); } catch (e) {}
+    if (wasBg) bgPausedByUser = false;
+  }
+}
+
+// ---------- shared ----------
+function start() {
+  report("start tapped, mode=" + (bgWanted() ? "background" : "normal") + ", started=" + started);
+  if (started) { if (mode === "bg" && audioEl && audioEl.paused) bgLoad(); return; }
+  started = true;
+  $("go").className = "on"; $("go").textContent = "On";
+  if (bgWanted()) startBg(); else startLive();
+  setInterval(tick, 250);
+}
+
+function tick() {
+  if (mode === "bg") {
+    $("meterbar").style.width = "0";
+    if (audioEl && !audioEl.paused && audioEl.buffered.length) {
+      var end = audioEl.buffered.end(audioEl.buffered.length - 1);
+      var ahead = end - audioEl.currentTime;
+      if (ahead > 2.5) { try { audioEl.currentTime = end - 0.6; } catch (e) {} }  // drifted: catch up
+      if (audioEl.readyState >= 3) setStatus("Playing", "background mode · delay about " + Math.max(0.5, ahead + 0.4).toFixed(1) + " s");
+    }
+    return;
+  }
+  $("meterbar").style.width = Math.min(100, peak * 140) + "%";
+  if (!linkUp || !bufL) return;
+  var ms = Math.round((w - r) / srcRate * 1000);
+  if (playing && Date.now() - lastMsg < 500) setStatus("Playing", "delay " + ms + " ms · " + srcRate + " Hz" + (underruns ? " · dropouts " + underruns : ""));
+  else if (Date.now() - lastMsg > 1000) setStatus("Connected", "PC is silent right now");
+  if (ctx && ctx.state === "suspended" && ctx.resume) ctx.resume();
+}
+
+function setVol() {
+  var v = $("vol").value / 100;
+  $("volv").textContent = Math.round(v * 100) + "%";
+  if (gainNode) gainNode.gain.value = v;
+  if (audioEl) audioEl.volume = Math.min(1, v);
+}
+
+// On iOS 17+ normal mode already keeps playing with the screen off (audioSession "playback"),
+// and Safari doesn't play the endless MP3 stream reliably, so the switch isn't needed there.
+var isIOS = /iPhone|iPad|iPod/.test(navigator.userAgent) ||
+            (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+var iosBackgroundOK = isIOS && !!navigator.audioSession;
+$("bg").checked = !iosBackgroundOK && store("ps_bg") === "1";
+if (iosBackgroundOK) $("bgrow").style.display = "none";
+showTip();
+if (iosBackgroundOK) $("tip").textContent = "On iPhone this keeps playing with the screen off or locked. Use the phone's volume buttons.";
+$("bg").onchange = function () {
+  store("ps_bg", bgWanted() ? "1" : "0");
+  showTip();
+  if (started) { if (bgWanted()) startBg(); else startLive(); }  // switch is a tap, so audio may start
+};
+$("go").onclick = start;
+$("vol").oninput = setVol; $("vol").onchange = setVol;
+</script>
+</body>
+</html>

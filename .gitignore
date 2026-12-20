@@ -1,0 +1,18 @@
+# Google's adb tools: users download these themselves (separate license)
+platform-tools/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# OS clutter
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# PyInstaller output
+build/
+dist/
+platform-tools.zip

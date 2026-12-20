@@ -1,0 +1,5 @@
+pyaudiowpatch; sys_platform == "win32"
+lameenc
+pillow
+qrcode
+pystray
